@@ -1,0 +1,160 @@
+# Reusable workflow for Tier 2 game repos, ADR 0005 decision D2. This file is also published,
+# byte for byte, as the only workflow of the public repo ardecia/pixel-build (#168), so it must
+# never check out or refer to the private engine repo: `.github/scripts/pixel_build.py check`
+# enforces that in CI, and `pixel_build.py export` writes the public repo's files.
+#
+# Caller in a game repo owned by ardecia (ardecia/game-<slug>):
+#   jobs:
+#     build:
+#       uses: ardecia/pixel-engine/.github/workflows/build-game.yml@v1
+#       permissions:
+#         contents: read
+#         packages: read      # installs the engine packages with the game repo's GITHUB_TOKEN
+#
+# Caller in a game repo on another account (it cannot call the private engine repo):
+#   jobs:
+#     build:
+#       uses: ardecia/pixel-build/.github/workflows/build-game.yml@v1
+#       permissions:
+#         contents: read
+#       secrets:
+#         packages_token: ${{ secrets.PIXEL_PACKAGES_TOKEN }}
+#   where PIXEL_PACKAGES_TOKEN is that account's own classic token with `read:packages`, and the
+#   account can read the engine packages (Read collaborator on the engine repo, whose access the
+#   packages inherit, or the package's "Manage access").
+#
+# No engine secret and no Rust toolchain: the engine comes as npm packages from GitHub Packages,
+# at the version the game pins in config.json `engine_version` (the single pin; the workflow
+# tag @v1 only selects the pipeline). npm authenticates with `packages_token` when given, else
+# with the caller's GITHUB_TOKEN; for the latter each engine package grants "Actions access" to
+# the ardecia/game-* repos (the owner sets this once per package, see release.yml). Packages
+# exist from engine v0.2.0; a game pinned to an older engine must move its pin first.
+#
+# Output: artifact `game-web-<sha>`, a static site (the web player + the game in `game/`);
+# serve it and open `/?game=game/`.
+name: Build Game
+
+on:
+  workflow_call:
+    inputs:
+      game_dir:
+        description: Game directory inside the caller repo
+        type: string
+        default: "."
+      packages_artifact:
+        description: >-
+          Engine-internal: install the engine packages from this artifact of the same run (npm
+          tarballs) instead of GitHub Packages. release.yml uses it to rehearse game builds
+          before publishing. Game repos leave it empty.
+        type: string
+        default: ""
+      artifact_name:
+        description: Name of the web build artifact (default game-web-<sha>)
+        type: string
+        default: ""
+    secrets:
+      packages_token:
+        description: >-
+          Optional. A classic token with read:packages that can read the @ardecia engine
+          packages. Needed by game repos on other accounts, whose GITHUB_TOKEN cannot be granted
+          package access. Without it the caller's GITHUB_TOKEN is used.
+        required: false
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  validate-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout game
+        uses: actions/checkout@v4
+        with:
+          path: game
+      - name: Read the engine pin
+        id: pin
+        env:
+          CONFIG: game/${{ inputs.game_dir }}/config.json
+          REHEARSAL: ${{ inputs.packages_artifact != '' }}
+        run: |
+          set -euo pipefail
+          pin=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['engine_version'])" "$CONFIG")
+          echo "engine_version $pin"
+          if ! [[ "$pin" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error file=$CONFIG::engine_version \"$pin\" must be vMAJOR.MINOR.PATCH"; exit 1
+          fi
+          major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
+          if [ "$REHEARSAL" != true ] && [ "$major" -eq 0 ] && [ "$minor" -lt 2 ]; then
+            echo "::error file=$CONFIG::engine packages exist from v0.2.0; set engine_version to v0.2.0 or later (see the engine CHANGELOG upgrade notes)"
+            exit 1
+          fi
+          echo "version=${pin#v}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: https://npm.pkg.github.com
+          scope: "@ardecia"
+      - name: Engine packages from this run (rehearsal)
+        if: inputs.packages_artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ inputs.packages_artifact }}
+          path: ${{ runner.temp }}/tarballs
+          merge-multiple: true
+      - name: Install the engine packages
+        env:
+          # The caller's packages_token if it passed one, else its GITHUB_TOKEN.
+          NODE_AUTH_TOKEN: ${{ secrets.packages_token || github.token }}
+          TOKEN_SOURCE: ${{ secrets.packages_token != '' && 'packages_token' || 'GITHUB_TOKEN' }}
+          VERSION: ${{ steps.pin.outputs.version }}
+          TARBALLS: ${{ inputs.packages_artifact != '' && format('{0}/tarballs', runner.temp) || '' }}
+        run: |
+          set -euo pipefail
+          engine="$RUNNER_TEMP/engine"
+          mkdir -p "$engine" && cd "$engine"
+          npm init -y > /dev/null
+          if [ -n "$TARBALLS" ]; then
+            ls "$TARBALLS"
+            # Only this runner's platform package: npm refuses to install the others (os/cpu).
+            npm install --no-audit --no-fund "$TARBALLS"/ardecia-pixel-tools-[0-9]*.tgz \
+              "$TARBALLS"/ardecia-pixel-tools-linux-x64-*.tgz "$TARBALLS"/ardecia-pixel-player-web-*.tgz
+          else
+            echo "npm.pkg.github.com auth: $TOKEN_SOURCE"
+            if ! npm install --no-audit --no-fund \
+              "@ardecia/pixel-tools@$VERSION" "@ardecia/pixel-player-web@$VERSION"; then
+              if [ "$TOKEN_SOURCE" = GITHUB_TOKEN ]; then
+                echo "::error::could not install the engine packages $VERSION with this repo's GITHUB_TOKEN. Repos outside the ardecia account must pass secrets.packages_token (a classic token with read:packages); ardecia repos need the packages' Actions access and 'packages: read'."
+              else
+                echo "::error::could not install the engine packages $VERSION with packages_token. Check that the token is a classic token with read:packages, not expired, and that its account can read the @ardecia packages, and that engine $VERSION is published."
+              fi
+              exit 1
+            fi
+          fi
+          npm ls --depth=0
+      - name: Validate the game (schema, cross-references, scripts, assets)
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/engine/node_modules/.bin/pixel-tools" validate \
+            --game-dir "$GITHUB_WORKSPACE/game/${{ inputs.game_dir }}"
+      - name: Assemble the web build (player + game)
+        run: |
+          set -euo pipefail
+          # The package names its site folder in package.json `pixelPlayer.site`.
+          player=$(cd "$RUNNER_TEMP/engine" && node -p '
+            const m = require.resolve("@ardecia/pixel-player-web/package.json");
+            require("path").join(m, "..", require(m).pixelPlayer.site)')
+          out="$RUNNER_TEMP/site"
+          cp -R "$player" "$out"
+          cp -R "game/${{ inputs.game_dir }}" "$out/game"
+          # Not part of the game: replay goldens and dot-files (.git, .github, editor files).
+          rm -rf "$out/game/golden"
+          find "$out/game" -name '.*' -prune -exec rm -rf {} +
+          echo "player $(cat "$out/pkg/VERSION"), game files: $(find "$out/game" -type f | wc -l)"
+          test -s "$out/game/config.json"
+          echo "SITE=$out" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name || format('game-web-{0}', github.sha) }}
+          path: ${{ env.SITE }}
+          retention-days: 7
